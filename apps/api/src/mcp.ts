@@ -59,7 +59,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "get_subscription",
-    description: "購読先の詳細。稼働中の取得設定(config)、設定の版の一覧（draft/active/rejected と検証結果）、実行中のAIセッション、セットごとのカスタムフィールド抽出状況。",
+    description: "購読先の詳細。稼働中の取得設定(config)、設定の版の一覧（draft/active/rejected と検証結果）、実行中のAIセッション、自動修復の履歴（autofix_attempts：原因・判定・適用の有無と理由・適用後のクロール結果・ロールバック・要対応か）、セットごとのカスタムフィールド抽出状況。",
     inputSchema: obj({ id: str("購読先ID") }, ["id"]),
     annotations: { readOnlyHint: true },
     run: (a, call) => call("GET", `/subscriptions/${enc(String(a.id))}`),
@@ -390,6 +390,7 @@ const TOOLS: Tool[] = [
 const INSTRUCTIONS = `Web Subscriber: Webページやフィードを定期取得して、新しい item（記事・催し・展覧会など）を集めるサービス。
 - 購読先(subscription) → 取得設定の版(config: draft/active) → 取得実行(run) → item。
 - 購読の追加・見直しは AI が設定の下書きを作る（非同期）。get_setup_session で ready を待ち、get_subscription の versions で検証結果(checks)を確認してから activate_config する。
+- 抽出エラーが続くと自動修復が走り、安全と判断できた修正案は自動で有効化される。status が recovered なら復旧済み、not_applied / needs_human / rolled_back なら人の確認が必要（get_subscription の autofix_attempts）。
 - セット(set)は購読先のまとまり。カスタムフィールド（開始日・会場など）を定義すると各 item から AI が値を取り出す。
 - セットは公開ページ（radar）にできる：publish_set（区分・並び順・絞り込み・表示形式を options で調整）。
 - 日時はUTCのISO文字列、日付の判定はJST。`;

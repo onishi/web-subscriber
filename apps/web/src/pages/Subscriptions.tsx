@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { api, fmtRelative, fmtTime, HEALTH_LABEL, END_LABEL, RUN_LABEL, CHANGE_LABEL } from "../api.js";
+import { api, fmtRelative, fmtTime, HEALTH_LABEL, END_LABEL, RUN_LABEL, CHANGE_LABEL, AUTOFIX_LABEL, AUTOFIX_CLASS } from "../api.js";
 import { useState } from "react";
 import { useApi } from "../hooks.js";
 import { useSets } from "./Sets.js";
@@ -90,6 +90,9 @@ export function SubscriptionsPage() {
                       {s.status === "paused" && <span className="badge">一時停止</span>}
                       {s.status === "active" && <HealthBadge health={s.health} detail={s.health_detail} />}
                       {s.active_jobs > 0 && <span className="badge accent">実行待ち/中</span>}
+                      {s.status === "active" && s.health !== "ok" && s.autofix_status && (
+                        <span className={`badge ${AUTOFIX_CLASS[s.autofix_status] ?? ""}`}>自動修復: {AUTOFIX_LABEL[s.autofix_status] ?? s.autofix_status}</span>
+                      )}
                       {s.draft_count > 0 && s.status !== "setup" && <span className="badge warn">修正案あり</span>}
                     </div>
                     {runStatus && (

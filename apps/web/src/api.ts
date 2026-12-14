@@ -86,4 +86,17 @@ export const END_LABEL: Record<string, string> = {
   lease_expired: "クローラ応答なし",
 };
 
+/** 自動修復の状態：「修正案を作れた」と「クロールが復旧した」を区別する */
+export const AUTOFIX_LABEL: Record<string, string> = {
+  running: "修復中",
+  applied: "適用済み・復旧確認待ち",
+  recovered: "復旧済み",
+  rolled_back: "適用後に失敗・元に戻した",
+  not_applied: "未適用・要確認",
+  needs_human: "要対応（自動修復を停止）",
+  failed: "修復失敗",
+};
+export const AUTOFIX_CLASS: Record<string, string> = { running: "accent", applied: "accent", recovered: "ok", rolled_back: "err", not_applied: "warn", needs_human: "err", failed: "err" };
+export const AUTOFIX_KIND_LABEL: Record<string, string> = { ai: "AIで修正案を作成", reuse: "既存の修正案を再検証", none: "—" };
+
 export const TRIGGER_LABEL: Record<string, string> = { scheduled: "定期", manual: "手動", retry: "再試行", activation: "設定適用" };

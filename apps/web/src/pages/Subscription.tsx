@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, fmtRelative, fmtTime, RUN_LABEL, CHANGE_LABEL, END_LABEL, TRIGGER_LABEL } from "../api.js";
+import { api, fmtRelative, fmtTime, RUN_LABEL, CHANGE_LABEL, END_LABEL, TRIGGER_LABEL, AUTOFIX_LABEL, AUTOFIX_CLASS, AUTOFIX_KIND_LABEL } from "../api.js";
 import { useApi } from "../hooks.js";
 import { HealthBadge, methodLabel } from "./Subscriptions.js";
 import { ItemList } from "./Items.js";
@@ -251,7 +251,7 @@ export function SubscriptionPage() {
         </div>
         {data.current_session && data.current_session.status !== "failed" && data.current_session.status !== "done" && (
           <p className="small">
-            {data.current_session.kind === "repair" ? "修正提案" : "AI設定"}：<Link to={`/setup/${data.current_session.id}`}>{data.current_session.status === "running" ? "実行中" : "結果を確認"}</Link>
+            {data.current_session.kind === "repair" ? "修正提案" : data.current_session.kind === "autofix" ? "自動修復" : "AI設定"}：<Link to={`/setup/${data.current_session.id}`}>{data.current_session.status === "running" ? "実行中" : "結果を確認"}</Link>
           </p>
         )}
         {drafts.length > 0 && (
@@ -262,15 +262,17 @@ export function SubscriptionPage() {
                 v{v.version}（{v.origin}）
               </Link>
             ))}
-            稼働中の設定は自動では変更されません。
+            抽出エラーの修正案は、検証で安全と判断できたものだけ自動で適用されます（それ以外は確認してから有効化してください）。
           </p>
         )}
+        <AutofixLatest attempts={data.autofix_attempts ?? []} health={s.health} />
       </div>
       <div className="tabs">
         {[
           ["items", "item"],
           ["runs", "クロール履歴"],
           ["config", "設定"],
+          ["autofix", "自動修復"],
         ].map(([k, l]) => (
           <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>
             {l}
@@ -279,6 +281,7 @@ export function SubscriptionPage() {
       </div>
       {tab === "items" && <ItemList subscriptionId={s.id} showViewTabs />}
       {tab === "runs" && <RunsTable subId={s.id} />}
+      {tab === "autofix" && <AutofixTable attempts={data.autofix_attempts ?? []} />}
       {tab === "config" && (
         <div className="panel table-wrap">
           <table className="small">
@@ -371,5 +374,80 @@ function FieldStatus({ rows, reload }: { rows: FieldStatusRow[]; reload: () => P
         );
       })}
     </ul>
+  );
+}
+
+/** 直近の自動修復：エラーのままなら状態と、人の対応が必要かを示す */
+function AutofixLatest({ attempts, health }: { attempts: any[]; health: string }) {
+  const a = attempts[0];
+  if (!a) return null;
+  // 復旧済みで、今は正常なら表示しない（履歴はタブで見られる）
+  if (a.status === "recovered" && health === "ok") return null;
+  const human = ["not_applied", "needs_human", "rolled_back", "failed"].includes(a.status);
+  return (
+    <p className="small">
+      <span className={`badge ${AUTOFIX_CLASS[a.status] ?? ""}`}>自動修復: {AUTOFIX_LABEL[a.status] ?? a.status}</span> <span className="muted">{fmtTime(a.updated_at)}</span> {a.reason}
+      {a.verify_result && <span className="muted">（{a.verify_result}）</span>}
+      {human && health !== "ok" && <strong>　人による確認が必要です。</strong>}
+    </p>
+  );
+}
+
+function AutofixTable({ attempts }: { attempts: any[] }) {
+  if (!attempts.length) return <p className="muted">自動修復の記録はありません（抽出エラーが続くと自動で修復を試みます）。</p>;
+  return (
+    <div className="panel table-wrap">
+      <table className="small">
+        <thead>
+          <tr>
+            <th>実行</th>
+            <th>方法</th>
+            <th>結果</th>
+            <th>エラーの原因</th>
+            <th>判定（修正案ごと）</th>
+            <th>適用した理由／しなかった理由</th>
+            <th>適用後のクロール</th>
+          </tr>
+        </thead>
+        <tbody>
+          {attempts.map((a) => (
+            <tr key={a.id}>
+              <td>
+                {fmtTime(a.created_at)}
+                {a.setup_session_id && (
+                  <div>
+                    <Link to={`/setup/${a.setup_session_id}`}>経過</Link>
+                  </div>
+                )}
+              </td>
+              <td>{AUTOFIX_KIND_LABEL[a.kind] ?? a.kind}</td>
+              <td>
+                <span className={`badge ${AUTOFIX_CLASS[a.status] ?? ""}`}>{AUTOFIX_LABEL[a.status] ?? a.status}</span>
+                {a.config_version_id && (
+                  <div>
+                    <Link to={`/configs/${a.config_version_id}`}>適用した設定</Link>
+                  </div>
+                )}
+              </td>
+              <td className="mono">{a.error_detail ?? "—"}</td>
+              <td>
+                {(a.decision ?? []).map((d: any) => (
+                  <div key={d.id}>
+                    <Link to={`/configs/${d.id}`}>v{d.version}</Link> {d.eligible ? <span className="badge ok">適用可</span> : <span className="badge warn">不可</span>} 検証 {d.ok_checks}/{d.total_checks}
+                    {d.revalidated ? "（再検証）" : ""}
+                    {!d.eligible && <span className="muted">：{d.reasons.join(" / ")}</span>}
+                  </div>
+                ))}
+              </td>
+              <td>{a.reason ?? "—"}</td>
+              <td>
+                {a.verify_result ?? "—"}
+                {a.status === "rolled_back" && <div className="badge err">ロールバック済み</div>}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }

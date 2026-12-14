@@ -5,6 +5,7 @@ import { type Env, newId, nowIso, json, scheduleMinute, nextRunAt, sha256, rando
 import { type AppVars } from "../auth.js";
 import { activateConfig, enqueueCrawl, enqueueProbe, type SubRow } from "../jobs.js";
 import { startSession } from "../ai/setup.js";
+import { listAttempts } from "../autofix.js";
 import { normalizePublicOptions, SLUG_RE, type PublicOptions } from "../public.js";
 import { FIELD_KEY_RE, FIELD_TYPES, buildFieldQuery, displayValue, loadFields, processFieldExtractions, refreshFieldsHash, setManualValues, revertManualValues, type FieldType, type SetField } from "../fields.js";
 
@@ -41,6 +42,7 @@ userApi.get("/subscriptions", async (c) => {
        (SELECT COUNT(*) FROM jobs j WHERE j.subscription_id = s.id AND j.kind = 'crawl' AND j.status IN ('queued','leased')) AS active_jobs,
        (SELECT status FROM setup_sessions ss WHERE ss.id = s.current_setup_session_id) AS setup_status,
        (SELECT COUNT(*) FROM config_versions d WHERE d.subscription_id = s.id AND d.state = 'draft') AS draft_count,
+       (SELECT a.status FROM autofix_attempts a WHERE a.subscription_id = s.id ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS autofix_status,
        (SELECT json_group_array(m.set_id) FROM set_members m WHERE m.subscription_id = s.id) AS set_ids_json,
        (SELECT r.run_status || '|' || COALESCE(r.change_status,'') || '|' || COALESCE(r.end_reason,'') FROM crawl_runs r WHERE r.subscription_id = s.id AND r.finished_at IS NOT NULL ORDER BY r.finished_at DESC LIMIT 1) AS last_run
      FROM subscriptions s
@@ -117,6 +119,8 @@ userApi.get("/subscriptions/:id", async (c) => {
     versions: versions.results.map((v) => ({ ...v, validation_summary: json((v as { validation_summary_json: string }).validation_summary_json, null) })),
     current_session: session,
     active_job: activeJob,
+    // 自動修復の履歴（原因・判定・適用の有無と理由・適用後のクロール結果・ロールバック・人の確認が必要か）
+    autofix_attempts: await listAttempts(c.env, s.id, 20),
     set_ids: fieldStatus.map((r) => r.set_id),
     // 入っているセットごとの、この購読先の item のカスタムフィールド抽出の状況
     field_status: fieldStatus.map((r) => ({ ...r, ai: !!c.env.GEMINI_API_KEY })),

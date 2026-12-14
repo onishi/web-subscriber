@@ -2,20 +2,25 @@
 // AI が試したい操作はすべて VPS へのプローブジョブに変換し、結果を待ってから次のターンへ進む。
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { fieldKeyErrors, titleWarnings } from "./quality";
+import { buildChecks, lacksContent, sameSite, sampleDetailUrls, type DetailValidation, type ValResult, type ValidationSummary } from "./validation";
 import { GoogleGenAI, type Content, type Part, type FunctionDeclaration } from "@google/genai";
 import { parseConfig, identityScheme, hashScheme, schemeHash, DetailSchema, type DetailConfig, type SubscriptionConfig, type ProbeRequest } from "@ws/shared";
 import { type Env, newId, nowIso, json } from "../env.js";
 import { activateConfig, enqueueProbe } from "../jobs.js";
+import { AUTOFIX, applyCandidate, compareWithExisting, markNotApplied, planAutofix, recheckCandidate, updateAttempt, type Assessment } from "../autofix.js";
 import { SYSTEM_PROMPT, TOOLS, DETAIL_SYSTEM_PROMPT, DETAIL_TOOLS } from "./prompt.js";
 
 export interface SetupParams {
   sessionId: string;
   subscriptionId: string;
-  kind: "setup" | "repair" | "detail";
+  /** autofix：AI を使わず、検証済みの修正案を再検証して自動適用する */
+  kind: "setup" | "repair" | "detail" | "autofix";
   url: string;
   triggerRunId?: string;
   /** 見直しのときの利用者からの指示（例：RSS ではなく一覧ページから取る） */
   instruction?: string;
+  /** 抽出エラーからの自動修復（autofix_attempts.id）。修正案を作ったあと、安全なら自動で適用する */
+  attemptId?: string;
 }
 
 interface Proposal {
@@ -58,15 +63,6 @@ async function loadProbe(env: Env, probeId: string): Promise<{ status: string; e
   return { status: p.status, error: p.error, summary };
 }
 
-function sameSite(a: string, b: string): boolean {
-  try {
-    const ha = new URL(a).hostname.replace(/^www\./, "");
-    const hb = new URL(b).hostname.replace(/^www\./, "");
-    return ha === hb || ha.endsWith("." + hb) || hb.endsWith("." + ha);
-  } catch {
-    return false;
-  }
-}
 
 function truncateJson(v: unknown, max = 24000): string {
   const s = JSON.stringify(v);
@@ -240,6 +236,14 @@ export class SetupWorkflow extends WorkflowEntrypoint<Env, SetupParams> {
     const env = this.env;
     const sid = p.sessionId;
     try {
+      if (p.kind === "autofix") {
+        // AI を使わない自動修復：検証済みの修正案を現在のページで再検証して適用する
+        await this.autoApply(step, p, null);
+        await sdo(step, "autofix-session-done", async () => {
+          await env.DB.prepare("UPDATE setup_sessions SET status = 'done', updated_at = ? WHERE id = ?").bind(nowIso(), sid).run();
+        });
+        return;
+      }
       let prop: Proposal;
       if (p.kind === "detail") {
         // 既存の購読設定に詳細ページの取得を追加する（一覧の抽出設定は変えない）
@@ -389,11 +393,75 @@ export class SetupWorkflow extends WorkflowEntrypoint<Env, SetupParams> {
           await addProgress(env, sid, "activate", "done", "検証がすべて通ったため自動で採用し、巡回を開始しました");
         });
       }
+      // 抽出エラーからの自動修復：今作った案と、これまでの修正案を検証結果で比べ、安全なら適用する
+      if (p.kind === "repair" && p.attemptId) await this.autoApply(step, p, result.cvId);
     } catch (e) {
       await sdo(step, "fail", async () => {
         await addProgress(env, sid, "error", "error", (e as Error).message);
         await env.DB.prepare("UPDATE setup_sessions SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").bind((e as Error).message, nowIso(), sid).run();
+        if (p.attemptId) await updateAttempt(env, p.attemptId, { status: "failed", reason: `自動修復に失敗: ${(e as Error).message.slice(0, 500)}` });
       });
+    }
+  }
+
+  /**
+   * 修正案を検証結果で比べ、安全と判断できる最良の案を有効化する（有効化で確認クロールが走る）。
+   * 今のセッションで検証した案（freshCvId）以外は、現在のページで再検証してから使う。
+   */
+  private async autoApply(step: WorkflowStep, p: SetupParams, freshCvId: string | null) {
+    const env = this.env;
+    const sid = p.sessionId;
+    const attemptId = p.attemptId!;
+    const plan = await sdo(step, "autofix-plan", async () => planAutofix(env, p.subscriptionId));
+    const decision: Assessment[] = plan.assessments;
+    const eligible = decision.filter((a) => a.eligible).slice(0, AUTOFIX.maxCandidates);
+    await sdo(step, "autofix-plan-note", async () =>
+      addProgress(env, sid, "autofix", "running", `修正案 ${decision.length} 件を検証結果で比較：適用候補 ${eligible.map((a) => `v${a.version}`).join(", ") || "なし"}`),
+    );
+    for (let i = 0; i < eligible.length; i++) {
+      const c = eligible[i];
+      if (c.id !== freshCvId) {
+        const re = await this.revalidate(step, p, c.id, i);
+        decision[decision.findIndex((d) => d.id === c.id)] = re;
+        if (!re.eligible) {
+          await sdo(step, `autofix-recheck-${i}-note`, async () => addProgress(env, sid, `autofix-recheck-${i}`, "info", `v${c.version} は再検証で不合格: ${re.reasons.join(" / ").slice(0, 300)}`));
+          continue;
+        }
+      }
+      const r = await sdo(step, "autofix-apply", async () => applyCandidate(env, attemptId, p.subscriptionId, c.id, decision));
+      await sdo(step, "autofix-applied-note", async () =>
+        addProgress(env, sid, "autofix", "done", `v${c.version} を自動で適用しました。${r.runId ? "確認のクロールを実行します" : "次回のクロールで復旧を確認します"}`),
+      );
+      return;
+    }
+    await sdo(step, "autofix-none", async () => {
+      await markNotApplied(env, attemptId, decision);
+      await addProgress(env, sid, "autofix", "done", "安全に適用できる修正案がないため、適用していません（人の確認が必要）");
+    });
+  }
+
+  /** 過去の修正案を現在のページで検証し直す（一覧を2回・詳細ページ） */
+  private async revalidate(step: WorkflowStep, p: SetupParams, cvId: string, i: number): Promise<Assessment> {
+    const env = this.env;
+    const sid = p.sessionId;
+    const pre = `autofix-recheck-${i}`;
+    const cv = await sdo(step, `${pre}-load`, async () => {
+      const r = await env.DB.prepare("SELECT version, config_json FROM config_versions WHERE id = ?").bind(cvId).first<{ version: number; config_json: string }>();
+      return { version: r!.version, config: JSON.parse(r!.config_json) as SubscriptionConfig };
+    });
+    try {
+      await sdo(step, `${pre}-start`, async () => addProgress(env, sid, pre, "running", `v${cv.version} を現在のページで再検証`));
+      const listCfg: SubscriptionConfig = { ...cv.config, detail: null };
+      const m = listCfg.fetch.method;
+      const v1 = (await this.probe(step, sid, `${pre}-1`, { kind: "extract", config: listCfg, max_pages: 3, methods: [m] })) as Record<string, ValResult>;
+      const v2 = (await this.probe(step, sid, `${pre}-2`, { kind: "extract", config: listCfg, max_pages: 3, methods: [m] })) as Record<string, ValResult>;
+      const main = v1[m];
+      const sample = main && !("error" in main) ? sampleDetailUrls(main, listCfg.source.url) : [];
+      const detail = cv.config.detail && sample.length ? ((await this.probe(step, sid, `${pre}-detail`, { kind: "detail", config: cv.config, urls: sample.slice(0, 5) })) as DetailValidation) : null;
+      return await sdo(step, `${pre}-assess`, async () => recheckCandidate(env, p.subscriptionId, cvId, v1, v2, detail));
+    } catch (e) {
+      const msg = (e as Error).message;
+      return { id: cvId, version: cv.version, eligible: false, reasons: [`再検証に失敗: ${msg.slice(0, 200)}`], ok_checks: 0, total_checks: 0, score: [0, 0, 0, 0, cv.version], revalidated: true };
     }
   }
 
@@ -674,69 +742,16 @@ export class SetupWorkflow extends WorkflowEntrypoint<Env, SetupParams> {
   private async finalize(p: SetupParams, prop: Proposal, v1: Record<string, ValResult>, v2: Record<string, ValResult>, detail: DetailValidation | null, genericOg: string | null = null) {
     const env = this.env;
     const m = prop.config.fetch.method;
-    const main = v1[m];
-    const again = v2[m];
     const other = m === "http" ? v1.browser : v1.http;
-    const unverified = [...prop.unverified];
-    const checks: { name: string; ok: boolean; detail: string }[] = [];
-    if (!main || "error" in main) throw new Error(`検証実行に失敗: ${(main as { error?: string })?.error ?? "no result"}`);
-    checks.push({ name: "取得・抽出", ok: main.outcome.extract_status === "success", detail: `${main.outcome.traversal} / ${main.outcome.end_reason}${main.outcome.error_detail ? " / " + main.outcome.error_detail : ""}` });
-    checks.push({ name: "item件数", ok: main.item_count > 0, detail: `${main.item_count}件（有効 ${main.valid_items}）` });
-    checks.push({ name: "識別キー", ok: main.identity_unique && main.identity_missing === 0, detail: main.identity_unique ? `一意（欠落 ${main.identity_missing}）` : "重複あり" });
-    const sameKeys = !!again && !("error" in again) && JSON.stringify([...(again.all_keys ?? [])].sort()) === JSON.stringify([...(main.all_keys ?? [])].sort());
-    checks.push({ name: "再実行での安定性", ok: sameKeys, detail: sameKeys ? "2回の実行で同じitem集合" : "2回の実行でitem集合が異なる" });
-    if (other && !("error" in other)) {
-      checks.push({ name: `${m === "http" ? "browser" : "http"}方式との比較`, ok: true, detail: `${m}: ${main.item_count}件 / ${m === "http" ? "browser" : "http"}: ${other.item_count}件（${other.outcome.extract_status}）` });
-    }
-    if (prop.config.paging.mode !== "none") {
-      const pages = main.pages.length;
-      if (!["no_next", "next_disabled", "max_items"].includes(main.outcome.end_reason)) unverified.push(`最終ページまでは未到達（検証は${pages}ページで打ち切り）`);
-    }
+    const again = v2[m];
+    const built = buildChecks(prop.config, v1, v2, detail, genericOg);
+    const { main, checks } = built;
+    const unverified = [...prop.unverified, ...built.unverified.filter((u) => !u.startsWith("公開日時"))];
     if (prop.config.extract && !prop.config.extract.items.empty_marker && !unverified.some((u) => u.includes("0件"))) unverified.push("0件時の表示は未観測（empty_marker 未設定。container が残れば正常0件として扱う）");
-    if (detail) {
-      const rate = detail.page_count ? detail.ok_pages / detail.page_count : 0;
-      checks.push({ name: "詳細ページの取得", ok: rate >= 0.8, detail: `${detail.ok_pages}/${detail.page_count} ページで取得` });
-      const fill = Object.entries(detail.field_fill);
-      // 本文を補うためのルールなら summary / content、画像のためだけのルール（一覧で本文が取れている）なら image が取れていればよい
-      const imageOnly = !!genericOg && !lacksContent(main);
-      checks.push({
-        name: "詳細ページのフィールド",
-        ok: fill.some(([k, v]) => (k === "summary" || k === "content" || (imageOnly && k === "image")) && v >= 0.8),
-        detail: fill.map(([k, v]) => `${k} ${Math.round(v * 100)}%`).join(" / "),
-      });
-    }
-    if (genericOg) {
-      // サイト共通の og:image の代わりに、詳細ページの代表画像がページごとに取れているか
-      // 詳細ページの値：標準外のフィールド（image など）は extracted の下に入る
-      const imgOf = (x: unknown) => {
-        const v = x as { image?: unknown; extracted?: { image?: unknown } } | undefined;
-        const i = v?.extracted?.image ?? v?.image;
-        return typeof i === "string" ? i : Array.isArray(i) ? String(i[0] ?? "") : "";
-      };
-      const imgs = (detail?.pages ?? []).map((x) => imgOf(x.values)).filter(Boolean);
-      const distinct = new Set(imgs.filter((u) => u !== genericOg)).size;
-      checks.push({ name: "画像", ok: !!detail && imgs.length >= Math.ceil(detail.page_count * 0.8) && distinct >= Math.min(2, imgs.length), detail: `og:image がサイト共通（${genericOg}）。詳細ページの代表画像 ${imgs.length}/${detail?.page_count ?? 0} ページ・異なる画像 ${distinct} 種` });
-    }
-    const tw = titleWarnings(main.items as { title?: unknown }[]);
-    checks.push({ name: "タイトル", ok: tw.length === 0, detail: tw.length ? tw.map((w) => w.split("。")[0]).join(" / ") : "見出しらしいタイトルが取れている" });
-    const ff = main.field_fill;
-    if (ff && ff.published_at < 0.5) unverified.push(`公開日時を取得できたitemは ${Math.round(ff.published_at * 100)}%`);
+    unverified.push(...built.unverified.filter((u) => u.startsWith("公開日時")));
 
     // 修正提案：既存itemとの照合率
-    let comparison: unknown = null;
-    if (p.kind === "repair") {
-      const ids = await schemeHash(identityScheme(prop.config));
-      const keys = (main.all_keys ?? []).slice(0, 200);
-      let matched = 0;
-      for (let i = 0; i < keys.length; i += 50) {
-        const ch = keys.slice(i, i + 50);
-        const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM items WHERE subscription_id = ? AND identity_scheme = ? AND identity_key IN (${ch.map(() => "?").join(",")})`)
-          .bind(p.subscriptionId, ids, ...ch)
-          .first<{ n: number }>();
-        matched += r?.n ?? 0;
-      }
-      comparison = { candidate_items: keys.length, matched_existing: matched, would_be_new: keys.length - matched };
-    }
+    const comparison = p.kind === "repair" ? await compareWithExisting(env, p.subscriptionId, prop.config, main.all_keys ?? []) : null;
 
     const report = {
       kind: p.kind,
@@ -753,74 +768,66 @@ export class SetupWorkflow extends WorkflowEntrypoint<Env, SetupParams> {
     };
     const reportKey = `sessions/${p.sessionId}/report.json`;
     await env.BLOBS.put(reportKey, JSON.stringify(report));
-    const cvId = newId();
-    const last = await env.DB.prepare("SELECT COALESCE(MAX(version), 0) AS v FROM config_versions WHERE subscription_id = ?").bind(p.subscriptionId).first<{ v: number }>();
-    const parent = await env.DB.prepare("SELECT active_config_version_id FROM subscriptions WHERE id = ?").bind(p.subscriptionId).first<{ active_config_version_id: string | null }>();
     const cfgJson = JSON.stringify(prop.config);
-    const summary = { checks, unverified, comparison, item_count: main.item_count, method: m };
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO config_versions (id, subscription_id, version, state, config_json, config_hash, identity_scheme_hash, hash_scheme_hash, origin, setup_session_id, parent_version_id, validation_report_key, validation_summary_json, note, created_at)
-         VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        cvId,
-        p.subscriptionId,
-        (last?.v ?? 0) + 1,
-        cfgJson,
-        await schemeHash(prop.config),
-        await schemeHash(identityScheme(prop.config)),
-        await schemeHash(hashScheme(prop.config)),
-        prop.origin,
-        p.sessionId,
-        parent?.active_config_version_id ?? null,
-        reportKey,
-        JSON.stringify(summary),
-        prop.rationale.slice(0, 2000),
-        nowIso(),
-      ),
-      env.DB.prepare("UPDATE setup_sessions SET status = 'ready', result_config_version_id = ?, report_key = ?, updated_at = ? WHERE id = ?").bind(cvId, reportKey, nowIso(), p.sessionId),
-    ]);
+    const cfgHash = await schemeHash(prop.config);
+    const summary: ValidationSummary = {
+      checks,
+      unverified,
+      comparison,
+      item_count: main.item_count,
+      method: m,
+      metrics: { ...built.metrics, heuristic: prop.origin === "heuristic" || prop.unverified.some((u) => u.includes("AI未使用")) },
+    };
+    const parent = await env.DB.prepare("SELECT active_config_version_id FROM subscriptions WHERE id = ?").bind(p.subscriptionId).first<{ active_config_version_id: string | null }>();
+    // 同じ設定の版を重ねて作らない：稼働中と同じなら修正になっていない。未適用の同じ設定案があれば検証結果だけ更新する
+    const same = await env.DB.prepare("SELECT id, version, state FROM config_versions WHERE subscription_id = ? AND config_hash = ? AND state IN ('active', 'draft') ORDER BY version DESC LIMIT 1")
+      .bind(p.subscriptionId, cfgHash)
+      .first<{ id: string; version: number; state: string }>();
+    if (same?.state === "active" && p.kind !== "setup") throw new Error(`作った設定案が稼働中の設定（v${same.version}）と同じでした（修正になっていません）`);
+    let cvId: string;
+    if (same?.state === "draft") {
+      cvId = same.id;
+      await env.DB.batch([
+        env.DB.prepare("UPDATE config_versions SET validation_report_key = ?, validation_summary_json = ?, setup_session_id = ?, note = ? WHERE id = ?").bind(reportKey, JSON.stringify(summary), p.sessionId, prop.rationale.slice(0, 2000), cvId),
+        env.DB.prepare("UPDATE setup_sessions SET status = 'ready', result_config_version_id = ?, report_key = ?, updated_at = ? WHERE id = ?").bind(cvId, reportKey, nowIso(), p.sessionId),
+      ]);
+      await addProgress(env, p.sessionId, "dedupe", "info", `既存の設定案 v${same.version} と同じ設定のため、新しい版は作らず検証結果を更新しました`);
+    } else {
+      cvId = newId();
+      const last = await env.DB.prepare("SELECT COALESCE(MAX(version), 0) AS v FROM config_versions WHERE subscription_id = ?").bind(p.subscriptionId).first<{ v: number }>();
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO config_versions (id, subscription_id, version, state, config_json, config_hash, identity_scheme_hash, hash_scheme_hash, origin, setup_session_id, parent_version_id, validation_report_key, validation_summary_json, note, created_at)
+           VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          cvId,
+          p.subscriptionId,
+          (last?.v ?? 0) + 1,
+          cfgJson,
+          cfgHash,
+          await schemeHash(identityScheme(prop.config)),
+          await schemeHash(hashScheme(prop.config)),
+          prop.origin,
+          p.sessionId,
+          parent?.active_config_version_id ?? null,
+          reportKey,
+          JSON.stringify(summary),
+          prop.rationale.slice(0, 2000),
+          nowIso(),
+        ),
+        env.DB.prepare("UPDATE setup_sessions SET status = 'ready', result_config_version_id = ?, report_key = ?, updated_at = ? WHERE id = ?").bind(cvId, reportKey, nowIso(), p.sessionId),
+      ]);
+    }
     const ok = checks.filter((c) => c.ok).length;
     return { headline: `検証 ${ok}/${checks.length} 項目OK・${main.item_count}件・未検証 ${unverified.length}件`, cvId, allOk: ok === checks.length && main.item_count > 0 };
   }
 }
 
-interface DetailValidation {
-  method: string;
-  page_count: number;
-  ok_pages: number;
-  field_fill: Record<string, number>;
-  pages: { url: string; ok: boolean; http_status?: number | null; error?: string; values?: unknown; failures?: unknown }[];
-}
 
-/** 一覧の item に本文がない：content が無く、summary も無いか短い */
-function lacksContent(v: ValResult): boolean {
-  if (v.item_count === 0 || (v.field_fill.content ?? 0) > 0) return false;
-  if ((v.field_fill.summary ?? 0) < 0.5) return true;
-  const items = v.items as { summary?: string }[];
-  const lens = items.map((i) => (i.summary ?? "").length);
-  return lens.reduce((a, b) => a + b, 0) / (lens.length || 1) < 60;
-}
 
-/** 詳細ページのサンプル：一覧の閲覧URLのうち購読先と同じサイトのもの */
-function sampleDetailUrls(v: ValResult, siteUrl: string): string[] {
-  const urls = (v.items as { link?: string }[]).map((i) => i.link).filter((u): u is string => !!u && /^https?:\/\//.test(u) && sameSite(u, siteUrl));
-  return [...new Set(urls)].slice(0, 6);
-}
 
-interface ValResult {
-  outcome: { traversal: string; end_reason: string; extract_status: string; error_detail: string | null };
-  pages: unknown[];
-  item_count: number;
-  valid_items: number;
-  identity_missing: number;
-  identity_unique: boolean;
-  field_fill: Record<string, number>;
-  items: unknown[];
-  all_keys: string[];
-}
 
-export async function startSession(env: Env, subscriptionId: string, kind: SetupParams["kind"], url: string, triggerRunId?: string, instruction?: string): Promise<string> {
+export async function startSession(env: Env, subscriptionId: string, kind: SetupParams["kind"], url: string, triggerRunId?: string, instruction?: string, attemptId?: string): Promise<string> {
   const sid = newId();
   const now = nowIso();
   await env.DB.batch([
@@ -835,6 +842,6 @@ export async function startSession(env: Env, subscriptionId: string, kind: Setup
     ),
     env.DB.prepare("UPDATE subscriptions SET current_setup_session_id = ?, updated_at = ? WHERE id = ?").bind(sid, now, subscriptionId),
   ]);
-  await env.SETUP_WORKFLOW.create({ id: sid, params: { sessionId: sid, subscriptionId, kind, url, triggerRunId, instruction } satisfies SetupParams });
+  await env.SETUP_WORKFLOW.create({ id: sid, params: { sessionId: sid, subscriptionId, kind, url, triggerRunId, instruction, attemptId } satisfies SetupParams });
   return sid;
 }

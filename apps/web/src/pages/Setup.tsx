@@ -21,7 +21,7 @@ export function SetupPage() {
   return (
     <div>
       <div className="row">
-        <h2>{data.kind === "repair" ? "修正提案" : data.kind === "detail" ? "リンク先からの取得ルール作成" : "AIによる設定生成"}</h2>
+        <h2>{data.kind === "repair" ? "修正提案" : data.kind === "autofix" ? "自動修復（修正案の再検証と適用）" : data.kind === "detail" ? "リンク先からの取得ルール作成" : "AIによる設定生成"}</h2>
         <span className="spacer" />
         <Link to={`/subscriptions/${data.subscription_id}`}>購読先へ</Link>
       </div>

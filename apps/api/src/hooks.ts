@@ -3,6 +3,7 @@ import { nowIso } from "./env.js";
 import type { CompleteHooks } from "./ingest.js";
 import type { SubRow } from "./jobs.js";
 import { startSession, addProgress } from "./ai/setup.js";
+import { triggerAutofix, verifyAutofix } from "./autofix.js";
 
 /** プローブ完了を、待っている Workflow に通知 */
 export async function notifyProbe(env: Env, probeId: string) {
@@ -23,17 +24,17 @@ export async function markProbeFailed(env: Env, probeId: string, err: string) {
 
 export function completeHooks(env: Env): CompleteHooks {
   return {
-    // 抽出の連続失敗：修正提案を自動作成（稼働中の設定は変えない。draft として提示）
-    async onExtractFailure(sub: SubRow, runId: string) {
-      const running = await env.DB.prepare("SELECT id FROM setup_sessions WHERE subscription_id = ? AND status = 'running'").bind(sub.id).first();
-      if (running) return;
-      const recent = await env.DB.prepare("SELECT id FROM setup_sessions WHERE subscription_id = ? AND kind = 'repair' AND created_at > ?")
-        .bind(sub.id, new Date(Date.now() - 20 * 3600_000).toISOString())
-        .first();
-      if (recent) return;
-      const cv = await env.DB.prepare("SELECT json_extract(config_json, '$.source.url') AS url FROM config_versions WHERE id = ?").bind(sub.active_config_version_id).first<{ url: string }>();
-      const sid = await startSession(env, sub.id, "repair", cv?.url ?? sub.input_url, runId);
-      await addProgress(env, sid, "trigger", "info", `抽出が ${sub.consecutive_extract_failures} 回連続で失敗したため自動で修正案を作成します`);
+    // 抽出の連続失敗：自動修復。検証済みの修正案があれば AI を使わずに再検証して適用し、
+    // なければ AI に修正案を作らせる（回数・間隔に上限）。安全と判断できない案は適用せず人の確認に回す
+    async onExtractFailure(sub: SubRow, runId: string, errorDetail: string | null) {
+      await triggerAutofix(env, sub, runId, errorDetail, async (kind, url, attemptId, note) => {
+        const sid = await startSession(env, sub.id, kind, url, runId, undefined, attemptId);
+        await addProgress(env, sid, "trigger", "info", note);
+        return sid;
+      });
+    },
+    async onRunFinalized(sub: SubRow, r) {
+      await verifyAutofix(env, sub.id, r);
     },
   };
 }

@@ -242,7 +242,9 @@ export async function ingestPage(env: Env, runId: string, body: PageSubmission):
 }
 
 export interface CompleteHooks {
-  onExtractFailure(sub: SubRow, runId: string): Promise<void>;
+  onExtractFailure(sub: SubRow, runId: string, errorDetail: string | null): Promise<void>;
+  /** 実行の締め（自動適用した設定の確認。onExtractFailure より先に呼ぶ） */
+  onRunFinalized?(sub: SubRow, r: { runId: string; configVersionId: string; success: boolean; extractProblem: boolean; health: string; healthDetail: string | null; seenItems: number }): Promise<void>;
 }
 
 export async function completeRun(env: Env, runId: string, body: CompleteSubmission, hooks: CompleteHooks): Promise<unknown> {
@@ -399,9 +401,20 @@ async function finalizeRun(env: Env, run: RunRow, body: CompleteSubmission, hook
     const n = await retryCountOf(env, run.id);
     await scheduleRetry(env, sub.id, run.id, n + 1);
   }
-  // 抽出の連続失敗で修正提案を自動作成
+  // 自動修復で適用した設定なら、復旧したか（失敗なら元に戻す）をここで確かめる
+  await hooks.onRunFinalized?.(sub, {
+    runId: run.id,
+    configVersionId: run.config_version_id,
+    success,
+    extractProblem,
+    health,
+    healthDetail,
+    seenItems: r!.seen_items ?? 0,
+  });
+  // 抽出の連続失敗で自動修復（修正案の作成・検証・適用）
   if (extractProblem && consecutiveExtract >= Number(env.REPAIR_AFTER_FAILURES || 2)) {
-    await hooks.onExtractFailure({ ...sub, consecutive_extract_failures: consecutiveExtract }, run.id);
+    const fresh = (await env.DB.prepare("SELECT * FROM subscriptions WHERE id = ?").bind(sub.id).first<SubRow>()) ?? sub;
+    if (fresh.consecutive_extract_failures >= Number(env.REPAIR_AFTER_FAILURES || 2)) await hooks.onExtractFailure(fresh, run.id, body.error_detail ?? null);
   }
   return { ok: true, run_status: outcome.runStatus, change_status: outcome.changeStatus, health };
 }
